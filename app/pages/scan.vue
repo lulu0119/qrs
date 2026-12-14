@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-const fps = ref(30)
+const fps = ref(60)
 
 const throttledFps = useDebounce(fps, 500)
 </script>
@@ -20,18 +20,5 @@ const throttledFps = useDebounce(fps, 500)
         w-full flex-1
       />
     </div>
-    <!-- <h2 flex items-center gap-4 text-3xl>
-      Results: {{ results.size }}
-      <button class="flex items-center gap2 border rounded-md px2 py1 text-base shadow" @click="results = new Set()">
-        <span i-carbon:clean inline-block />
-        Clear
-      </button>
-    </h2> -->
-    <!-- <div>
-      <div v-for="(item, index) of results" :key="index" font-mono>
-        ID:{{ index }}:<br>
-        {{ item }}
-      </div>
-    </div> -->
   </div>
 </template>

@@ -9,7 +9,7 @@ enum ReadPhase {
 }
 
 const error = ref<any>()
-const fps = ref(20)
+const fps = ref(30)
 const sliceSize = ref(1000)
 const throttledFps = useDebounce(fps, 500)
 const readPhase = ref<ReadPhase>(ReadPhase.Idle)
@@ -57,7 +57,7 @@ async function onFileChange(file?: File) {
 
 const config = useRuntimeConfig()
 
-const isPrefixed = ref(true)
+const isPrefixed = ref(false)
 const prefix = computed(() => {
   if (!isPrefixed.value) {
     return ''
@@ -88,7 +88,7 @@ const prefix = computed(() => {
           v-model.lazy="sliceSize"
           type="number"
           :min="1"
-          :max="2000"
+          :max="2400"
           border="~ gray/25 rounded-lg"
           w-full flex-1 bg-transparent px2 py1 text-sm shadow-sm
         >

@@ -1,7 +1,12 @@
 import { GIFEncoder } from 'gifenc'
-import { fromUint8Array } from 'js-base64'
-import { encode } from 'uqr'
-import { binaryToBlock, blockToBinary, createDecoder, createEncoder } from '../packages/luby-transform/src'
+import {
+  createFountainDecoder,
+  createFountainEncoder,
+  decodePacketFromQrPayload,
+  encodePacketForQr,
+  encodeQrRawBytes,
+  qrModulesToBooleanMatrix,
+} from '../packages/chroma-fountain/src'
 import { GIF_PALETTE, qrMatrixToIndexedPixels } from './gif'
 
 interface GifExportOptions {
@@ -15,15 +20,20 @@ interface GifExportOptions {
   onProgress?: (frames: number) => void
 }
 
-/** Verify the exact exported blocks with the receiver's decoder; cancellation produces no file. */
 export async function encodeGif({ data, sliceSize, frames, fps, size, prefix, signal, onProgress }: GifExportOptions) {
   if (signal?.aborted)
     return
 
-  const encoder = createEncoder(data, sliceSize)
-  const decoder = createDecoder()
+  const encoder = createFountainEncoder(data, { symbolSize: sliceSize })
+  const decoder = createFountainDecoder({
+    sessionId: encoder.sessionId,
+    totalBytes: encoder.totalBytes,
+    symbolCount: encoder.symbolCount,
+    symbolSize: encoder.symbolSize,
+    compressed: encoder.compressed,
+  })
   const recoveryError = 'This sequence cannot recover the file. Increase the multiplier or frame count and try again.'
-  if (frames < encoder.k)
+  if (frames < encoder.symbolCount)
     throw new Error(recoveryError)
 
   const gif = GIFEncoder()
@@ -34,16 +44,21 @@ export async function encodeGif({ data, sliceSize, frames, fps, size, prefix, si
     if (signal?.aborted)
       return
 
-    const binary = blockToBinary(encoder.fountain().next().value)
-    const qr = encode(prefix + fromUint8Array(binary))
-    const pixels = qrMatrixToIndexedPixels(qr.data, size, 5)
+    const packet = encoder.nextPacket()
+    const qrPayload = encodePacketForQr(packet, prefix)
+    const encodedQr = encodeQrRawBytes(qrPayload)
+    const pixels = qrMatrixToIndexedPixels(qrModulesToBooleanMatrix(encodedQr), size, 4)
     gif.writeFrame(pixels, size, size, {
       palette: frame === 0 ? GIF_PALETTE : undefined,
       delay,
       repeat: 0,
     })
-    if (!recovered)
-      recovered = decoder.addBlock(binaryToBlock(binary))
+
+    if (!recovered) {
+      const parsed = decodePacketFromQrPayload(qrPayload)
+      if (parsed)
+        recovered = decoder.addPacket(parsed).solved
+    }
 
     onProgress?.(frame + 1)
     if (frame % 4 === 3)
@@ -55,7 +70,7 @@ export async function encodeGif({ data, sliceSize, frames, fps, size, prefix, si
   if (!recovered)
     throw new Error(recoveryError)
 
-  const decoded = decoder.getDecoded()
+  const decoded = decoder.reconstruct()
   if (!decoded || decoded.length !== data.length || !decoded.every((byte, index) => byte === data[index]))
     throw new Error(recoveryError)
 
