@@ -1,7 +1,15 @@
 <script lang="ts" setup>
-import { fromUint8Array } from 'js-base64'
-import { blockToBinary, createEncoder, type EncodedBlock, type LtEncoder } from 'luby-transform'
-import { renderSVG } from 'uqr'
+import type { FountainEncoder, FountainPacket } from 'chroma-fountain'
+import {
+  createFountainEncoder,
+  DEFAULT_QUIET_ZONE,
+  encodePacketForQr,
+  encodeQrRawBytes,
+  MAX_SYMBOL_SIZE,
+  PACKET_OVERHEAD_BYTES,
+  QR_MAX_BYTE_PAYLOAD,
+  renderQrToRgba,
+} from 'chroma-fountain'
 import { gifFilename, resolveGifFrameCount } from '~~/utils/gif'
 import { useKiloBytesNumberFormat } from '~/composables/intlNumberFormat'
 
@@ -13,24 +21,33 @@ const props = withDefaults(defineProps<{
   sliceSize: number
   prefix?: string
 }>(), {
-  maxScansPerSecond: 20,
+  maxScansPerSecond: 30,
   sliceSize: 1000,
   prefix: '',
 })
 
+const canvasRef = ref<HTMLCanvasElement>()
 const count = ref(0)
 const blockCount = ref(0)
-let encoder: LtEncoder
-watch(() => [props.data, props.sliceSize], () => {
-  encoder = createEncoder(props.data, props.sliceSize)
-  blockCount.value = encoder.k
-}, { immediate: true })
-const svg = ref<string>()
-const block = shallowRef<EncodedBlock>()
+const packet = shallowRef<FountainPacket>()
+let encoder: FountainEncoder
 
-const renderTime = ref(0)
-const framePerSecond = computed(() => 1000 / renderTime.value)
-const bytes = useKiloBytesNumberFormat(computed(() => ((block.value?.bytes || 0) / 1024).toFixed(2)))
+function resolveSafeSymbolSize(requested: number, prefix: string): number {
+  const maxForMode = prefix
+    ? Math.max(16, Math.floor((QR_MAX_BYTE_PAYLOAD - prefix.length) * 3 / 4) - PACKET_OVERHEAD_BYTES - 4)
+    : MAX_SYMBOL_SIZE
+  return Math.max(1, Math.min(maxForMode, Math.floor(requested) || 1000))
+}
+
+watch(() => [props.data, props.sliceSize, props.prefix] as const, ([nextData, nextSlice, nextPrefix]) => {
+  encoder = createFountainEncoder(nextData, {
+    symbolSize: resolveSafeSymbolSize(nextSlice, nextPrefix),
+  })
+  blockCount.value = encoder.symbolCount
+}, { immediate: true })
+
+const framePerSecond = ref(0)
+const bytes = useKiloBytesNumberFormat(computed(() => ((packet.value?.totalBytes || 0) / 1024).toFixed(2)))
 
 const GIF_SIZE_OPTIONS = [256, 384, 512, 768, 1024]
 const DEFAULT_GIF_SIZE = 512
@@ -51,23 +68,57 @@ const exportError = ref('')
 const exportSize = ref(0)
 let exportController: AbortController | undefined
 let isMounted = false
+let isLivePaused = false
+let rafId: number | null = null
+let lastFrameAt = 0
+let fpsWindowStart = 0
+let fpsWindowFrames = 0
+
 const exportDuration = computed(() => gifFrameCount.value / gifFps.value)
 
-let pauseLive = () => {}
-let resumeLive = () => {}
+function renderNextFrame(now: number) {
+  const canvas = canvasRef.value
+  if (!canvas)
+    return
 
-let previousFrameTime = 0
+  const next = encoder.nextPacket()
+  packet.value = next
+  const qrPayload = encodePacketForQr(next, props.prefix)
+  const encoded = encodeQrRawBytes(qrPayload)
 
-function renderNextFrame() {
-  const data = encoder.fountain().next().value
-  block.value = data
-  const binary = blockToBinary(data)
-  const str = fromUint8Array(binary)
-  svg.value = renderSVG(props.prefix + str, { border: 5 })
-  const now = performance.now()
-  renderTime.value = now - previousFrameTime
-  previousFrameTime = now
+  const rendered = renderQrToRgba(encoded, DEFAULT_QUIET_ZONE, 1)
+  if (canvas.width !== rendered.width || canvas.height !== rendered.height) {
+    canvas.width = rendered.width
+    canvas.height = rendered.height
+  }
+  const ctx = canvas.getContext('2d')
+  if (ctx) {
+    const imageData = new ImageData(rendered.rgba, rendered.width, rendered.height)
+    ctx.putImageData(imageData, 0, 0)
+  }
+
   count.value++
+  fpsWindowFrames++
+  if (fpsWindowStart === 0)
+    fpsWindowStart = now
+  const elapsed = now - fpsWindowStart
+  if (elapsed >= 500) {
+    framePerSecond.value = (fpsWindowFrames / elapsed) * 1000
+    fpsWindowStart = now
+    fpsWindowFrames = 0
+  }
+}
+
+function tick(now: number) {
+  rafId = requestAnimationFrame(tick)
+  if (isLivePaused)
+    return
+
+  const interval = 1000 / Math.max(1, props.maxScansPerSecond)
+  if (lastFrameAt === 0 || now - lastFrameAt >= interval - 1.5) {
+    lastFrameAt = now
+    renderNextFrame(now)
+  }
 }
 
 /** Seed exact mode from the current count while retaining the multiplier on return. */
@@ -81,8 +132,10 @@ function cancelExport() {
   exportController?.abort()
 }
 
-function download(bytes: Uint8Array) {
-  const blob = new Blob([bytes], { type: 'image/gif' })
+function download(outputBytes: Uint8Array) {
+  const copy = new Uint8Array(outputBytes.byteLength)
+  copy.set(outputBytes)
+  const blob = new Blob([copy], { type: 'image/gif' })
   const url = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = url
@@ -106,18 +159,18 @@ async function exportGif() {
   exportProgress.value = 0
   exportError.value = ''
   exportSize.value = 0
-  pauseLive()
+  isLivePaused = true
 
   try {
     const options = {
       data: props.data,
-      sliceSize: props.sliceSize,
+      sliceSize: resolveSafeSymbolSize(props.sliceSize, props.prefix),
       frames,
       fps: gifFps.value,
       size: gifSize.value,
       prefix: props.prefix,
       signal: controller.signal,
-      onProgress: (frames: number) => { exportProgress.value = frames },
+      onProgress: (done: number) => { exportProgress.value = done },
     }
     const { encodeGif } = await import('~~/utils/gif-export')
     const output = await encodeGif(options)
@@ -134,18 +187,16 @@ async function exportGif() {
     isExporting.value = false
     exportController = undefined
     if (isMounted) {
-      previousFrameTime = performance.now()
-      resumeLive()
+      lastFrameAt = 0
+      isLivePaused = false
     }
   }
 }
 
 onMounted(() => {
   isMounted = true
-  previousFrameTime = performance.now()
-  const controls = useIntervalFn(renderNextFrame, () => 1000 / props.maxScansPerSecond)
-  pauseLive = controls.pause
-  resumeLive = controls.resume
+  renderNextFrame(performance.now())
+  rafId = requestAnimationFrame(tick)
 })
 
 watch(() => [props.data, props.sliceSize, props.prefix], cancelExport)
@@ -153,7 +204,9 @@ watch(() => [props.data, props.sliceSize, props.prefix], cancelExport)
 onBeforeUnmount(() => {
   isMounted = false
   exportController?.abort()
-  pauseLive()
+  isLivePaused = true
+  if (rafId !== null)
+    cancelAnimationFrame(rafId)
 })
 </script>
 
@@ -162,13 +215,13 @@ onBeforeUnmount(() => {
     <Collapsable w-full>
       <div grid-cols="[150px_1fr]" font="mono!" grid w-full gap-x-4 gap-y-2 overflow-x-auto whitespace-nowrap p2 text-sm>
         <span text-neutral-500>Indices</span>
-        <span text-right md:text-left>{{ block?.indices }}</span>
+        <span text-right md:text-left>{{ packet?.packetId }}</span>
         <span text-neutral-500>Total</span>
-        <span text-right md:text-left>{{ block?.k }}</span>
+        <span text-right md:text-left>{{ packet?.symbolCount }}</span>
         <span text-neutral-500>Bytes</span>
         <span text-right md:text-left>{{ bytes }}</span>
         <span text-neutral-500>Bitrate</span>
-        <span text-right md:text-left>{{ ((block?.bytes || 0) / 1024 * framePerSecond).toFixed(2) }} Kbps</span>
+        <span text-right md:text-left>{{ ((packet?.symbolSize || 0) / 1024 * framePerSecond).toFixed(2) }} Kbps</span>
         <span text-neutral-500>Frame Count</span>
         <span text-right md:text-left>{{ count }}</span>
         <span text-neutral-500>FPS</span>
@@ -289,7 +342,6 @@ onBeforeUnmount(() => {
           type="button"
           bg="neutral-800 dark:neutral-100"
           text="white dark:neutral-900"
-
           :disabled="!gifFrameCount"
           flex items-center justify-center gap-2 rounded-lg px-4 py-2 disabled:cursor-not-allowed disabled:op-40 hover:op-85
           @click="exportGif"
@@ -306,24 +358,22 @@ onBeforeUnmount(() => {
     >
       <div relative w-full>
         <div
-          class="aspect-square [&>svg]:h-full [&>svg]:w-full"
-
+          class="aspect-square"
           h-full w-full overflow-hidden rounded="~ sm:lg"
-          v-html="svg"
-        />
+        >
+          <canvas
+            ref="canvasRef"
+            class="qr-pixel-canvas block h-full w-full"
+          />
+        </div>
       </div>
     </div>
   </div>
 </template>
 
-<style>
-.arc {
-  box-sizing: border-box;
-  border-radius: 50%;
-  background: #285655;
-  mix-blend-mode: lighten;
-  mask:
-    linear-gradient(#000 0 0) content-box intersect,
-    conic-gradient(#000 var(--deg), #0000 0);
+<style scoped>
+.qr-pixel-canvas {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
 }
 </style>

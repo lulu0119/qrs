@@ -17,6 +17,7 @@ export default defineNuxtConfig({
   },
   alias: {
     'luby-transform': fileURLToPath(new URL('./packages/luby-transform/src/index.ts', import.meta.url)),
+    'chroma-fountain': fileURLToPath(new URL('./packages/chroma-fountain/src/index.ts', import.meta.url)),
   },
 
   runtimeConfig: {

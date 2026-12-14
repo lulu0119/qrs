@@ -1,18 +1,16 @@
 <script lang="ts" setup>
-import { toUint8Array } from 'js-base64'
-import { binaryToBlock, readFileHeaderMetaFromBuffer } from 'luby-transform'
-import QrScanner from 'qr-scanner'
-
+import type { WorkerFrameReport } from '~/composables/workers/chroma-decode.worker'
+import { readFileHeaderMetaFromBuffer } from 'luby-transform'
 import { createCameraQueue, resolvePreferredCamera } from '~~/utils/camera'
+import { createChromaDecodeWorker } from '~/composables/chroma-decode'
 import { useKiloBytesNumberFormat } from '~/composables/intlNumberFormat'
-import { createLTDecodeWorker } from '~/composables/lt-decode'
 import { useBytesRate } from '~/composables/timeseries'
 import { CameraSignalStatus } from '~/types'
 
 const props = withDefaults(defineProps<{
   maxScansPerSecond?: number
 }>(), {
-  maxScansPerSecond: 30,
+  maxScansPerSecond: 60,
 })
 
 const bytesReceived = ref(0)
@@ -44,109 +42,76 @@ const { bytesRate: fps } = useBytesRate(shutterCount, {
 })
 
 const devices = shallowRef<MediaDeviceInfo[]>([])
-
 const cameraSignalStatus = ref(CameraSignalStatus.Waiting)
 const cameras = computed(() => devices.value.filter(i => i.kind === 'videoinput' && i.deviceId))
-/**
- * Camera explicitly picked by the user, empty by default so the rear camera is requested.
- * Uses a new storage key because the previous one stored an auto-picked (often front) camera.
- */
 const selectedCamera = useLocalStorage('qrs-camera-choice', '')
 const preferredCamera = computed(() => resolvePreferredCamera(selectedCamera.value, cameras.value))
 const activeCamera = ref<string>()
-
-// const results = defineModel<Set<string>>('results', { default: new Set() })
-
-let qrScanner: QrScanner | undefined
 
 const error = ref<any>()
 const video = shallowRef<HTMLVideoElement>()
 const videoWidth = ref(0)
 const videoHeight = ref(0)
 
-const cameraQueue = createCameraQueue({
-  getPreferredCamera: () => preferredCamera.value,
-  listCameras: async () => {
-    await updateDevices()
-    return cameras.value
-  },
-  getActiveSettings: getActiveCameraSettings,
-  switchCamera: async id => qrScanner?.setCamera(id),
-  onSettled(deviceId) {
-    activeCamera.value = deviceId
-    updateCameraStatus()
-  },
-  onError(e) {
-    console.error(e)
-    error.value = e
-    updateCameraStatus()
-  },
-})
+let activeStream: MediaStream | null = null
+let captureInFlight = false
+let captureLoopRunning = false
+let fallbackCanvas: HTMLCanvasElement | null = null
+let fallbackCtx: CanvasRenderingContext2D | null = null
+let lastCaptureAt = 0
 
-/** Forget a stored choice once permission-granted enumeration shows the camera is gone. */
-watch(preferredCamera, (camera) => {
-  if (selectedCamera.value && camera === 'environment' && cameras.value.some(i => i.label))
-    selectedCamera.value = ''
-})
+const supportsOffscreenBitmap = typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap === 'function'
 
-onMounted(async () => {
-  localStorage.removeItem('qrs-selected-camera')
-  useEventListener(navigator.mediaDevices, 'devicechange', updateDevices)
-  updateDevices()
-  watch(() => props.maxScansPerSecond, maxScansPerSecond => cameraQueue.run(async (isDisposed) => {
-    if (qrScanner) {
-      qrScanner.destroy()
-      qrScanner = undefined
-      await new Promise(resolve => setTimeout(resolve, 1000))
-      if (isDisposed())
-        return
-    }
-    qrScanner = new QrScanner(video.value!, async (result) => {
-      try {
-        await scanFrame(result)
+function stopCameraStream() {
+  if (activeStream) {
+    for (const track of activeStream.getTracks())
+      track.stop()
+    activeStream = null
+  }
+  if (video.value)
+    video.value.srcObject = null
+}
+
+async function openCameraStream(targetCamera: string) {
+  if (!navigator?.mediaDevices?.getUserMedia) {
+    cameraSignalStatus.value = CameraSignalStatus.NotSupported
+    return
+  }
+
+  stopCameraStream()
+  const videoConstraint: MediaTrackConstraints = targetCamera === 'environment'
+    ? {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1920, min: 1280 },
+        height: { ideal: 1080, min: 720 },
+        frameRate: { ideal: 60, min: 30 },
       }
-      catch (e) {
-        error.value = e
-        console.error(e)
+    : {
+        deviceId: { exact: targetCamera },
+        width: { ideal: 1920, min: 1280 },
+        height: { ideal: 1080, min: 720 },
+        frameRate: { ideal: 60, min: 30 },
       }
-    }, {
-      maxScansPerSecond,
-      highlightCodeOutline: false,
-      highlightScanRegion: true,
-      calculateScanRegion: ({ videoHeight, videoWidth }) => {
-        const size = Math.min(videoWidth, videoHeight)
-        return {
-          x: size === videoWidth ? 0 : (videoWidth - size) / 2,
-          y: size === videoHeight ? 0 : (videoHeight - size) / 2,
-          width: size,
-          height: size,
-        }
-      },
-      preferredCamera: preferredCamera.value,
-      onDecodeError(e) {
-        if (e && e.toString && !e.toString().includes('No QR code found')) {
-          console.error(e)
-          error.value = e
-        }
-      },
-    })
-    qrScanner.setInversionMode('both')
-    await qrScanner.start()
-  }), { immediate: true })
-  watch(preferredCamera, camera => cameraQueue.run(async () => qrScanner?.setCamera(camera)))
-  useIntervalFn(() => {
-    updateCameraStatus()
-  }, 250)
-})
-onUnmounted(() => {
-  cameraQueue.dispose()
-  qrScanner?.destroy()
-})
 
-/**
- * Enumerate devices without requesting permission ourselves; requesting it here would
- * open a second stream next to the scanner's and cause extra permission prompts.
- */
+  let stream: MediaStream
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false })
+  }
+  catch {
+    const fallbackConstraint: MediaTrackConstraints = targetCamera === 'environment'
+      ? { facingMode: 'environment' }
+      : { deviceId: { exact: targetCamera } }
+    stream = await navigator.mediaDevices.getUserMedia({ video: fallbackConstraint, audio: false })
+  }
+
+  activeStream = stream
+  if (video.value) {
+    video.value.srcObject = stream
+    await video.value.play().catch(() => {})
+    updateCameraStatus()
+  }
+}
+
 async function updateDevices() {
   try {
     devices.value = await navigator.mediaDevices?.enumerateDevices() ?? []
@@ -157,19 +122,18 @@ async function updateDevices() {
 }
 
 function getActiveCameraSettings(): MediaTrackSettings {
-  const stream = video.value?.srcObject as MediaStream | null | undefined
-  return stream?.getVideoTracks()[0]?.getSettings() ?? {}
+  return activeStream?.getVideoTracks()[0]?.getSettings() ?? {}
 }
 
-async function updateCameraStatus() {
+function updateCameraStatus() {
   try {
     if (!(navigator && 'mediaDevices' in navigator && 'getUserMedia' in navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function')) {
       cameraSignalStatus.value = CameraSignalStatus.NotSupported
       return
     }
 
-    videoHeight.value = video.value!.videoHeight
-    videoWidth.value = video.value!.videoWidth
+    videoHeight.value = video.value?.videoHeight ?? 0
+    videoWidth.value = video.value?.videoWidth ?? 0
 
     if (videoWidth.value === 0 || videoHeight.value === 0) {
       cameraSignalStatus.value = CameraSignalStatus.Waiting
@@ -180,39 +144,56 @@ async function updateCameraStatus() {
   }
   catch (e) {
     console.error(e)
-
     if ((e as Error).name === 'NotAllowedError' || (e as Error).name === 'NotFoundError') {
       cameraSignalStatus.value = CameraSignalStatus.NotGranted
       return
     }
-
     error.value = e
   }
 }
 
-const decoderWorker = createLTDecodeWorker()
-onUnmounted(() => decoderWorker.dispose())
-const decoderStatus = ref<Awaited<ReturnType<typeof decoderWorker.getStatus>>>({
-  encodedBlocks: new Set(),
-  decodedData: [],
-  encodedCount: 0,
-  decodedCount: 0,
-  meta: null!,
+const cameraQueue = createCameraQueue({
+  getPreferredCamera: () => preferredCamera.value,
+  listCameras: async () => {
+    await updateDevices()
+    return cameras.value
+  },
+  getActiveSettings: getActiveCameraSettings,
+  switchCamera: async id => openCameraStream(id),
+  onSettled(deviceId) {
+    activeCamera.value = deviceId
+    updateCameraStatus()
+  },
+  onError(e) {
+    console.error(e)
+    error.value = e
+    if ((e as Error)?.name === 'NotAllowedError' || (e as Error)?.name === 'NotFoundError')
+      cameraSignalStatus.value = CameraSignalStatus.NotGranted
+    else
+      updateCameraStatus()
+  },
 })
+
+watch(preferredCamera, (camera) => {
+  if (selectedCamera.value && camera === 'environment' && cameras.value.some(i => i.label))
+    selectedCamera.value = ''
+})
+
+const decoderWorker = createChromaDecodeWorker()
 
 const k = ref(0)
 const bytes = ref(0)
+const symbolSize = ref(0)
 const checksum = ref(0)
-
-const cached = new Set<string>()
+const decodedBlocks = ref(0)
+const receivedPackets = ref(0)
 const startTime = ref(0)
 const endTime = ref(0)
 
 const dataUrl = ref<string>()
 const dots = useTemplateRef<HTMLDivElement[]>('dots')
 const status = ref<number[]>([])
-const decodedBlocks = computed(() => status.value.filter(i => i === 1).length)
-const receivedBytes = computed(() => decoderStatus.value.encodedCount * (decoderStatus.value.meta?.data.length ?? 0))
+const receivedBytes = computed(() => Math.min(bytes.value, decodedBlocks.value * symbolSize.value))
 
 const filename = ref<string | undefined>()
 const contentType = ref<string | undefined>()
@@ -222,33 +203,13 @@ const dataType = ref<'file' | 'link'>('file')
 const bytesFormatted = useKiloBytesNumberFormat(computed(() => (bytes.value / 1024).toFixed(2)))
 const receivedBytesFormatted = useKiloBytesNumberFormat(computed(() => (receivedBytes.value / 1024).toFixed(2)))
 
-function getStatus() {
-  const array = Array.from({ length: k.value }, () => 0)
-  for (let i = 0; i < k.value; i++) {
-    if (decoderStatus.value.decodedData[i] != null)
-      array[i] = 1
-  }
-  for (const block of decoderStatus.value.encodedBlocks) {
-    for (const i of block.indices) {
-      if (array[i] === 0 || array[i]! > block.indices.length) {
-        array[i] = block.indices.length
-      }
-      else {
-        console.warn(`Unexpected block #${i} status: ${array[i]}`)
-      }
-    }
-  }
-  return array
-}
-
-function pluse(index: number) {
+function pulse(index: number) {
   const el = dots.value?.[index]
   if (!el)
     return
   el.style.transition = 'none'
   el.style.transform = 'scale(1.3)'
   el.style.filter = 'hue-rotate(-90deg)'
-  // // force reflow
   void el.offsetWidth
   el.style.transition = 'transform 0.3s, filter 0.3s'
   el.style.transform = 'none'
@@ -257,85 +218,81 @@ function pluse(index: number) {
 
 function toDataURL(data: Uint8Array, type: string): string {
   type ||= 'application/octet-stream'
-  return URL.createObjectURL(new Blob([data], { type }))
+  const copy = new Uint8Array(data.byteLength)
+  copy.set(data)
+  return URL.createObjectURL(new Blob([copy], { type }))
 }
 
-let decoderInitPromise: Promise<any> | undefined
-async function scanFrame(result: QrScanner.ScanResult) {
+function handleReport(report: WorkerFrameReport) {
   cameraSignalStatus.value = CameraSignalStatus.Ready
-  let strData = result.data
-
-  if (!strData)
+  if (!report.detected)
     return
 
-  if (strData.startsWith('http')) {
-    strData = strData.slice(strData.indexOf('#') + 1)
-  }
-
-  bytesReceived.value += strData.length
-  totalValidBytesReceived.value = decoderStatus.value.encodedCount * (decoderStatus.value.meta?.data.length ?? 0)
-
-  // Do not process the same QR code twice
-  if (cached.has(strData))
-    return
-  if (cached.size && strData) {
+  bytesReceived.value += report.rawPayloadBytes
+  if (!report.duplicate && report.sessionId)
     shutterCount.value += 1
-  }
 
-  error.value = undefined
-  const binary = toUint8Array(strData)
-  const data = binaryToBlock(binary)
-  // Data set changed, reset decoder
-  if (checksum.value !== data.checksum) {
+  if (!report.sessionId)
+    return
+
+  if (checksum.value !== report.sessionId) {
     if (k.value && !dataUrl.value) {
       // eslint-disable-next-line no-alert
       if (!window.confirm('Scanned different files. You have unfinished transmission, are you sure to start a new one?')) {
         return
       }
+      if (report.sessionMismatch) {
+        void decoderWorker.reset()
+        checksum.value = 0
+        k.value = 0
+        decodedBlocks.value = 0
+        receivedPackets.value = 0
+        status.value = []
+        return
+      }
     }
-    decoderInitPromise = decoderWorker.createDecoder()
-    checksum.value = data.checksum
-    bytes.value = data.bytes
-    k.value = data.k
+    checksum.value = report.sessionId
+    bytes.value = report.totalBytes ?? 0
+    k.value = report.symbolCount ?? 0
+    symbolSize.value = report.symbolSize ?? 0
     startTime.value = now()
     endTime.value = 0
-    cached.clear()
     filename.value = undefined
     contentType.value = undefined
     textContent.value = undefined
     dataUrl.value = undefined
+    dataType.value = 'file'
   }
-  // The previous data set is already decoded, skip for any new blocks
   else if (endTime.value) {
     return
   }
-  await decoderInitPromise
 
-  cached.add(strData)
-  k.value = data.k
+  error.value = undefined
+  k.value = report.symbolCount ?? k.value
+  bytes.value = report.totalBytes ?? bytes.value
+  symbolSize.value = report.symbolSize ?? symbolSize.value
+  decodedBlocks.value = report.rank ?? decodedBlocks.value
+  receivedPackets.value = report.receivedPackets ?? receivedPackets.value
+  totalValidBytesReceived.value = receivedBytes.value
 
-  data.indices.map(i => pluse(i))
-  const success = await decoderWorker.addBlock(data)
-  decoderStatus.value = await decoderWorker.getStatus()
-  status.value = getStatus()
-  if (success) {
+  if (report.pivotStatus)
+    status.value = Array.from(report.pivotStatus)
+  if (report.packetId !== undefined && report.packetId < k.value)
+    pulse(report.packetId)
+
+  if (report.solved && report.decodedData) {
     endTime.value = now()
-
-    const merged = (await decoderWorker.getDecoded())!
+    const merged = new Uint8Array(report.decodedData)
     const [mergedData, meta] = readFileHeaderMetaFromBuffer(merged)
     dataUrl.value = toDataURL(mergedData, meta.contentType)
-
     filename.value = meta.filename
     contentType.value = meta.contentType
 
     if (contentType.value.startsWith('text/')) {
       const text = new TextDecoder().decode(mergedData)
-
       textContent.value = text
-      // auto open if it's a URL
       if (/^https?:\/\//.test(text)) {
         dataType.value = 'link'
-
         setTimeout(() => {
           try {
             window.open(text, '_blank')
@@ -348,6 +305,96 @@ async function scanFrame(result: QrScanner.ScanResult) {
     }
   }
 }
+
+async function captureAndDecodeFrame() {
+  if (captureInFlight || endTime.value)
+    return
+  const el = video.value
+  if (!el || el.readyState < 2 || !el.videoWidth || !el.videoHeight)
+    return
+
+  const current = now()
+  const minInterval = 1000 / Math.max(1, props.maxScansPerSecond)
+  if (current - lastCaptureAt < minInterval - 1.5)
+    return
+
+  lastCaptureAt = current
+  videoWidth.value = el.videoWidth
+  videoHeight.value = el.videoHeight
+  captureInFlight = true
+
+  try {
+    let report: WorkerFrameReport
+    if (supportsOffscreenBitmap) {
+      const bitmap = await createImageBitmap(el)
+      report = await decoderWorker.decodeBitmap(bitmap)
+    }
+    else {
+      if (!fallbackCanvas || fallbackCanvas.width !== videoWidth.value || fallbackCanvas.height !== videoHeight.value) {
+        fallbackCanvas = document.createElement('canvas')
+        fallbackCanvas.width = videoWidth.value
+        fallbackCanvas.height = videoHeight.value
+        fallbackCtx = fallbackCanvas.getContext('2d', { willReadFrequently: true })
+      }
+      if (!fallbackCtx)
+        return
+      fallbackCtx.drawImage(el, 0, 0, videoWidth.value, videoHeight.value)
+      const imageData = fallbackCtx.getImageData(0, 0, videoWidth.value, videoHeight.value)
+      report = await decoderWorker.decodeRgba(imageData.data, videoWidth.value, videoHeight.value)
+    }
+    handleReport(report)
+  }
+  catch (e) {
+    error.value = e
+    console.error(e)
+  }
+  finally {
+    captureInFlight = false
+  }
+}
+
+function scheduleCaptureLoop() {
+  if (!captureLoopRunning)
+    return
+  const el = video.value as (HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number }) | undefined
+  if (el?.requestVideoFrameCallback) {
+    el.requestVideoFrameCallback(() => {
+      captureAndDecodeFrame()
+      scheduleCaptureLoop()
+    })
+  }
+  else {
+    requestAnimationFrame(() => {
+      captureAndDecodeFrame()
+      scheduleCaptureLoop()
+    })
+  }
+}
+
+onMounted(() => {
+  localStorage.removeItem('qrs-selected-camera')
+  useEventListener(navigator.mediaDevices, 'devicechange', updateDevices)
+  updateDevices()
+
+  captureLoopRunning = true
+  cameraQueue.run(async (isDisposed) => {
+    await openCameraStream(preferredCamera.value)
+    if (!isDisposed())
+      scheduleCaptureLoop()
+  })
+
+  watch(preferredCamera, camera => cameraQueue.run(async () => openCameraStream(camera)))
+  useIntervalFn(() => {
+    updateCameraStatus()
+  }, 250)
+})
+
+onUnmounted(() => {
+  captureLoopRunning = false
+  cameraQueue.dispose()
+  stopCameraStream()
+  decoderWorker.dispose()
+})
 
 useUnsavedChange(() => {
   if (k.value && !dataUrl.value) {
@@ -422,7 +469,7 @@ function now() {
     <div v-if="k" relative h-4 rounded bg-black:75 text-white font-mono shadow>
       <div
         bg="green-400" border="~ green4 rounded" transition="all ease" absolute inset-y-0 h-full w-full duration-1000
-        :style="{ maxWidth: `${decodedBlocks === k ? 100 : (Math.min(1, receivedBytes / bytes * 0.66) * 100).toFixed(2)}%` }"
+        :style="{ maxWidth: `${(Math.min(1, decodedBlocks / k) * 100).toFixed(2)}%` }"
       />
     </div>
 
@@ -455,7 +502,7 @@ function now() {
         <span text-neutral-500>Decoded</span>
         <span text-right md:text-left>{{ decodedBlocks }}</span>
         <span text-neutral-500>Received blocks</span>
-        <span text-right md:text-left>{{ decoderStatus.encodedCount }}</span>
+        <span text-right md:text-left>{{ receivedPackets }}</span>
         <span text-neutral-500>Expected bytes</span>
         <span text-right md:text-left>{{ bytesFormatted }}</span>
         <span text-neutral-500>Received bytes</span>
@@ -478,26 +525,11 @@ function now() {
             v-for="x, idx of status"
             :key="idx"
             ref="dots"
-
             flex="~ items-center justify-center"
             h-4 w-4 overflow-hidden text-8px
             border="~ rounded"
             :class="x === 1 ? 'bg-green:100 border-green4!' : x > 1 ? 'bg-amber border-amber4 text-amber-900 dark:text-amber-200' : 'bg-gray:50 border-gray'"
-            :style="{ '--un-bg-opacity': Math.max(0.5, (11 - x) / 10) }"
-          >
-            {{ ([0, 1, 2].includes(x)) ? '' : x }}
-          </div>
-        </div>
-      </div>
-    </Collapsable>
-
-    <Collapsable v-if="k" label="Blocks">
-      <div flex="~ gap-1 wrap" max-w-150 p2 text-xs>
-        <div v-for="i, idx of decoderStatus.encodedBlocks" :key="idx" border="~ gray/10 rounded" p1>
-          <template v-for="x, idy of i.indices" :key="x">
-            <span v-if="idy !== 0" op25>, </span>
-            <span :style="{ color: `hsl(${x * 40}, 40%, 60%)` }">{{ x }}</span>
-          </template>
+          />
         </div>
       </div>
     </Collapsable>

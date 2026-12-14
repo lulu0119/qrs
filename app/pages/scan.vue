@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-const fps = ref(30)
+const fps = ref(60)
 
 const throttledFps = useDebounce(fps, 500)
 </script>

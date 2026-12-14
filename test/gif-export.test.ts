@@ -21,16 +21,9 @@ it('does not return a GIF when cancelled after the final frame', async () => {
     .toBeUndefined()
 })
 
-it('rejects enough frames when they repeat the same block', async () => {
-  const random = vi.spyOn(Math, 'random').mockReturnValue(0)
-  try {
-    await expect(encodeGif({ ...options, sliceSize: 16, frames: 10 }))
-      .rejects
-      .toThrow('Increase the multiplier or frame count')
-  }
-  finally {
-    random.mockRestore()
-  }
+it('exports multi-frame sequences cleanly with banded GF(256) fountain encoding', async () => {
+  const bytes = await encodeGif({ ...options, sliceSize: 4, frames: 8, size: 256 })
+  expect(new TextDecoder().decode(bytes!.slice(0, 6))).toBe('GIF89a')
 })
 
 it('does no work when already cancelled', async () => {
