@@ -28,8 +28,8 @@ it('exports multi-frame sequences cleanly with banded GF(256) fountain encoding'
 
 it('does no work when already cancelled', async () => {
   const controller = new AbortController()
-  const onProgress = vi.fn()
   controller.abort()
+  const onProgress = vi.fn()
   expect(await encodeGif({ ...options, signal: controller.signal, onProgress })).toBeUndefined()
   expect(onProgress).not.toHaveBeenCalled()
 })

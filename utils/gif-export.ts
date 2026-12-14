@@ -20,6 +20,7 @@ interface GifExportOptions {
   onProgress?: (frames: number) => void
 }
 
+/** Verify the exact exported blocks with the receiver's decoder; cancellation produces no file. */
 export async function encodeGif({ data, sliceSize, frames, fps, size, prefix, signal, onProgress }: GifExportOptions) {
   if (signal?.aborted)
     return
@@ -47,7 +48,7 @@ export async function encodeGif({ data, sliceSize, frames, fps, size, prefix, si
     const packet = encoder.nextPacket()
     const qrPayload = encodePacketForQr(packet, prefix)
     const encodedQr = encodeQrRawBytes(qrPayload)
-    const pixels = qrMatrixToIndexedPixels(qrModulesToBooleanMatrix(encodedQr), size, 4)
+    const pixels = qrMatrixToIndexedPixels(qrModulesToBooleanMatrix(encodedQr), size, 5)
     gif.writeFrame(pixels, size, size, {
       palette: frame === 0 ? GIF_PALETTE : undefined,
       delay,

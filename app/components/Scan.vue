@@ -236,6 +236,21 @@ function handleReport(report: WorkerFrameReport) {
     return
 
   if (checksum.value !== report.sessionId) {
+    if (k.value && !dataUrl.value) {
+      // eslint-disable-next-line no-alert
+      if (!window.confirm('Scanned different files. You have unfinished transmission, are you sure to start a new one?')) {
+        return
+      }
+      if (report.sessionMismatch) {
+        void decoderWorker.reset()
+        checksum.value = 0
+        k.value = 0
+        decodedBlocks.value = 0
+        receivedPackets.value = 0
+        status.value = []
+        return
+      }
+    }
     checksum.value = report.sessionId
     bytes.value = report.totalBytes ?? 0
     k.value = report.symbolCount ?? 0
@@ -415,14 +430,14 @@ function now() {
     <Collapsable v-if="dataUrl" label="Result" :default="true">
       <div flex="~ col gap-2" relative>
         <div flex="~ col gap-2" p2>
-          <div v-if="dataType === 'link'" break-words text-wrap text-blue underline op80 hover:op100>
+          <div v-if="dataType === 'link'" :src="dataUrl" break-words text-wrap text-blue underline op80 hover:op100>
             <a :href="textContent" target="_blank" rel="noopener noreferrer">{{ textContent }}</a>
           </div>
           <img v-else-if="contentType?.startsWith('image/')" :src="dataUrl">
           <video v-else-if="contentType?.startsWith('video/')" controls autoplay muted>
             <source :src="dataUrl" :type="contentType">
           </video>
-          <div v-else-if="contentType?.startsWith('text/')" break-words text-wrap>
+          <div v-else-if="contentType?.startsWith('text/')" :src="dataUrl" break-words text-wrap>
             {{ textContent }}
           </div>
         </div>
@@ -450,9 +465,10 @@ function now() {
       </div>
     </Collapsable>
 
+    <!-- This is a progress bar that is not accurate but feels comfortable. -->
     <div v-if="k" relative h-4 rounded bg-black:75 text-white font-mono shadow>
       <div
-        bg="green-400" border="~ green4 rounded" transition="all ease" absolute inset-y-0 h-full w-full duration-300
+        bg="green-400" border="~ green4 rounded" transition="all ease" absolute inset-y-0 h-full w-full duration-1000
         :style="{ maxWidth: `${(Math.min(1, decodedBlocks / k) * 100).toFixed(2)}%` }"
       />
     </div>
@@ -479,9 +495,9 @@ function now() {
         <span text-right md:text-left>{{ filename || '<unknown>' }}</span>
         <span text-neutral-500>Content-Type</span>
         <span text-right md:text-left>{{ contentType || '<unknown>' }}</span>
-        <span text-neutral-500>Session ID</span>
+        <span text-neutral-500>Checksum</span>
         <span text-right md:text-left>{{ checksum }}</span>
-        <span text-neutral-500>Symbols</span>
+        <span text-neutral-500>Indices</span>
         <span text-right md:text-left>{{ k }}</span>
         <span text-neutral-500>Decoded</span>
         <span text-right md:text-left>{{ decodedBlocks }}</span>
@@ -494,7 +510,7 @@ function now() {
         <span text-neutral-500>Time elapsed</span>
         <span text-right md:text-left>{{ k === 0 ? 0 : (((endTime || now()) - startTime) / 1000).toFixed(2) }} s</span>
         <span text-neutral-500>Average bitrate</span>
-        <span text-right md:text-left>{{ startTime === 0 ? '0.00' : (receivedBytes / 1024 / Math.max(0.01, ((endTime || now()) - startTime) / 1000)).toFixed(2) }} KB/s</span>
+        <span text-right md:text-left>{{ (receivedBytes / 1024 / ((endTime || now()) - startTime) * 1000).toFixed(2) }} Kbps</span>
       </div>
     </Collapsable>
 

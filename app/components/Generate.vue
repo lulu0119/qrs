@@ -29,7 +29,6 @@ const props = withDefaults(defineProps<{
 const canvasRef = ref<HTMLCanvasElement>()
 const count = ref(0)
 const blockCount = ref(0)
-const qrVersion = ref(0)
 const packet = shallowRef<FountainPacket>()
 let encoder: FountainEncoder
 
@@ -86,7 +85,6 @@ function renderNextFrame(now: number) {
   packet.value = next
   const qrPayload = encodePacketForQr(next, props.prefix)
   const encoded = encodeQrRawBytes(qrPayload)
-  qrVersion.value = encoded.version
 
   const rendered = renderQrToRgba(encoded, DEFAULT_QUIET_ZONE, 1)
   if (canvas.width !== rendered.width || canvas.height !== rendered.height) {
@@ -123,6 +121,7 @@ function tick(now: number) {
   }
 }
 
+/** Seed exact mode from the current count while retaining the multiplier on return. */
 function setFrameMode(mode: 'multiplier' | 'frames') {
   if (mode === 'frames' && frameMode.value !== mode)
     customFrameCount.value = gifFrameCount.value || 60
@@ -215,14 +214,14 @@ onBeforeUnmount(() => {
   <div w-full flex flex-col items-center gap-4>
     <Collapsable w-full>
       <div grid-cols="[150px_1fr]" font="mono!" grid w-full gap-x-4 gap-y-2 overflow-x-auto whitespace-nowrap p2 text-sm>
-        <span text-neutral-500>Packet ID</span>
+        <span text-neutral-500>Indices</span>
         <span text-right md:text-left>{{ packet?.packetId }}</span>
         <span text-neutral-500>Total</span>
-        <span text-right md:text-left>{{ packet?.symbolCount }} (QR v{{ qrVersion }})</span>
+        <span text-right md:text-left>{{ packet?.symbolCount }}</span>
         <span text-neutral-500>Bytes</span>
         <span text-right md:text-left>{{ bytes }}</span>
         <span text-neutral-500>Bitrate</span>
-        <span text-right md:text-left>{{ ((packet?.symbolSize || 0) / 1024 * framePerSecond).toFixed(2) }} KB/s</span>
+        <span text-right md:text-left>{{ ((packet?.symbolSize || 0) / 1024 * framePerSecond).toFixed(2) }} Kbps</span>
         <span text-neutral-500>Frame Count</span>
         <span text-right md:text-left>{{ count }}</span>
         <span text-neutral-500>FPS</span>

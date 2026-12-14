@@ -96,7 +96,34 @@ function processRgbaFrame(rgba: Uint8ClampedArray, width: number, height: number
     }
   }
 
-  let sessionMismatch = false
+  if (
+    decoder
+    && !decoder.isSolved
+    && (
+      decoder.sessionId !== packet.sessionId
+      || decoder.symbolCount !== packet.symbolCount
+      || decoder.symbolSize !== packet.symbolSize
+      || decoder.totalBytes !== packet.totalBytes
+    )
+  ) {
+    return {
+      detected: true,
+      decodeMs,
+      version: frame.version,
+      corners: frame.corners,
+      correctedBytes: frame.correctedBytes,
+      rawPayloadBytes: frame.payload.length,
+      sessionId: packet.sessionId,
+      totalBytes: packet.totalBytes,
+      symbolCount: packet.symbolCount,
+      symbolSize: packet.symbolSize,
+      accepted: false,
+      duplicate: false,
+      solved: false,
+      sessionMismatch: true,
+    }
+  }
+
   if (
     !decoder
     || decoder.sessionId !== packet.sessionId
@@ -104,7 +131,6 @@ function processRgbaFrame(rgba: Uint8ClampedArray, width: number, height: number
     || decoder.symbolSize !== packet.symbolSize
     || decoder.totalBytes !== packet.totalBytes
   ) {
-    sessionMismatch = decoder !== null && !decoder.isSolved
     decoder = createFountainDecoder({
       sessionId: packet.sessionId,
       totalBytes: packet.totalBytes,
@@ -142,7 +168,7 @@ function processRgbaFrame(rgba: Uint8ClampedArray, width: number, height: number
     accepted: outcome.accepted,
     duplicate: outcome.duplicate,
     solved: decodedData !== undefined,
-    sessionMismatch,
+    sessionMismatch: false,
     pivotStatus: decoder.getPivotStatus(),
     decodedData,
   }
